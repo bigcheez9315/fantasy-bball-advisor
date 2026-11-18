@@ -171,3 +171,29 @@ def test_returning_player_forces_drop_of_lowest_long_term_value():
     (back, drop, when), = ret.forced
     assert (back.name, drop.name, when) == ("Austin Reaves", "Kel'el Ware", days[1])
     assert not back.is_out and reaves.is_out  # original untouched
+
+
+def test_lineup_follows_matchup_leverage_not_season_value(monkeypatch):
+    # The Dybantsa/Ware call: nearly equal season value, but only one helps
+    # the categories that are still in play this week.
+    from fantasy.lineup import optimize
+    from fantasy.matchup import CatOutlook, leverage, matchup_value
+    from fantasy.players import Player
+
+    monkeypatch.setenv("PUNT_CATS", "TO")
+    rows = [
+        CatOutlook("AST", 0, 0, 0, 0, 0.50),   # coin flip
+        CatOutlook("BLK", 0, 0, 0, 0, 0.98),   # locked
+        CatOutlook("TO", 0, 0, 0, 0, 0.50),    # punted
+    ]
+    w = leverage(rows)
+    assert w["AST"] == 1.0 and w["TO"] == 0.0 and w["BLK"] < 0.1
+
+    wing = Player(pid=1, name="wing", positions=["SF"])
+    wing.blended_z, wing.blended_value = {"AST": 1.0, "BLK": -1.0}, -4.3
+    big = Player(pid=2, name="big", positions=["C"])
+    big.blended_z, big.blended_value = {"AST": -1.0, "BLK": 2.0, "TO": 3.0}, -4.1
+
+    assert optimize([wing, big], ["Util"]).starters[0][1].name == "big"
+    plan = optimize([wing, big], ["Util"], value=lambda p: matchup_value(p, w))
+    assert plan.starters[0][1].name == "wing"

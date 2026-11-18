@@ -305,6 +305,25 @@ def expected_wins(rows: list[CatOutlook]) -> float:
     return sum(r.p_win for r in rows if r.cat not in punted)
 
 
+# A category's leverage is how much an extra bit of production moves its win
+# probability: 4p(1-p) peaks at 1.0 for a coin flip and fades toward 0 for a
+# category that's locked or lost. The floor just breaks ties.
+LEVERAGE_FLOOR = 0.05
+
+
+def leverage(rows: list[CatOutlook]) -> dict[str, float]:
+    punted = punt_cats()
+    return {
+        r.cat: 0.0 if r.cat in punted else max(LEVERAGE_FLOOR, 4 * r.p_win * (1 - r.p_win))
+        for r in rows
+    }
+
+
+def matchup_value(player: Player, weights: dict[str, float]) -> float:
+    """A player's per-category value, weighted by what's still in play."""
+    return sum(z * weights.get(cat, 0.0) for cat, z in player.blended_z.items())
+
+
 @dataclass
 class Returns:
     """Injured players coming back this week, and who has to go to make room."""
@@ -510,18 +529,27 @@ def _streamers(
     return pool[:k]
 
 
-def run(client: Any, analysis: Any, today: dt.date | None = None) -> MatchupReport:
+@dataclass
+class WeekState:
+    matchup: Matchup
+    days: list[dt.date]
+    opp_players: list[Player]
+    returning: dict[str, dt.date]
+    ret: Returns
+    me_proj: Projection
+    opp_proj: Projection
+    rows: list[CatOutlook]
+
+
+def week_state(client: Any, analysis: Any, today: dt.date | None = None) -> WeekState:
+    """This week's matchup, both projections and the category outlook."""
     from .players import WINDOW_ORDER, attach_stats, parse_row
     from .valuation import score_players
 
     today = today or analysis.date
-    my_key = client.my_team_key()
-    matchup = parse_matchup(client.matchup_raw(), my_key)
+    matchup = parse_matchup(client.matchup_raw(), client.my_team_key())
     if matchup is None:
         raise SystemExit("No matchup this week (bye or offseason).")
-    settings = client.settings()
-    max_adds = int(settings.get("max_weekly_adds") or 0)
-    waiver_days = int(settings.get("waiver_time") or DEFAULT_WAIVER_DAYS)
 
     # Opponent roster, valued on the same pools as everyone else.
     opp_players = [parse_row(r, "opp") for r in client.team_roster(matchup.opp.team_key)]
@@ -543,6 +571,20 @@ def run(client: Any, analysis: Any, today: dt.date | None = None) -> MatchupRepo
     )
     opp_proj = project(matchup.opp.totals, opp_players, slots, days, schedule)
     rows = outlook(analysis.cats, matchup.me.totals, matchup.opp.totals, me_proj, opp_proj)
+    return WeekState(matchup, days, opp_players, returning, ret, me_proj, opp_proj, rows)
+
+
+def run(client: Any, analysis: Any, today: dt.date | None = None) -> MatchupReport:
+    today = today or analysis.date
+    state = week_state(client, analysis, today)
+    matchup, days, opp_players = state.matchup, state.days, state.opp_players
+    returning, ret = state.returning, state.ret
+    me_proj, opp_proj, rows = state.me_proj, state.opp_proj, state.rows
+    schedule, slots = analysis.schedule, analysis.slots
+    my_key = client.my_team_key()
+    settings = client.settings()
+    max_adds = int(settings.get("max_weekly_adds") or 0)
+    waiver_days = int(settings.get("waiver_time") or DEFAULT_WAIVER_DAYS)
 
     # Stress test: the opponent spends adds on the best free-agent streamers,
     # each replacing their weakest player from today on.

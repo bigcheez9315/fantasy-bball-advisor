@@ -386,7 +386,52 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
 
 def cmd_lineup(args: argparse.Namespace) -> int:
-    result = _run_analysis(args)
+    from . import lineup as lineup_mod
+    from . import matchup as matchup_mod
+
+    client = _client(args)
+    result = analysis_mod.run(
+        client,
+        date=_parse_date(getattr(args, "date", None)),
+        mode=args.mode,
+        weights=WindowWeights.parse(args.weights),
+        candidate_limit=args.candidates,
+        min_gain=args.min_gain,
+        include_questionable=not args.strict_health,
+        skip_schedule=args.no_schedule,
+    )
+    # Set the lineup for this week's matchup: weight each category by how
+    # much it can still swing. Falls back to season value with no matchup.
+    leverage: dict[str, float] = {}
+    if not args.season_value:
+        try:
+            state = matchup_mod.week_state(client, result)
+            leverage = matchup_mod.leverage(state.rows)
+        except SystemExit:
+            pass
+    if leverage:
+        def value(p):
+            return matchup_mod.matchup_value(p, leverage)
+
+        season_plan = result.lineup
+        result.lineup = lineup_mod.optimize(
+            result.my_players, result.slots, date=result.date,
+            schedule=result.schedule,
+            include_questionable=not args.strict_health, value=value,
+        )
+        result.lineup.notes.append(
+            "Set for this week's matchup. Category weights (1 = coin flip, "
+            "~0 = locked or lost): "
+            + ", ".join(f"{c} {w:.2f}" for c, w in leverage.items())
+        )
+        if season_plan is not None:
+            moved_in = result.lineup.starter_ids() - season_plan.starter_ids()
+            for _, p in result.lineup.starters:
+                if p.pid in moved_in:
+                    result.lineup.notes.append(
+                        f"{p.name} starts for the matchup even though season "
+                        "value alone would sit him."
+                    )
     if args.json:
         payload = report_mod.to_dict(result)
         print(json.dumps({"date": payload["date"], "lineup": payload["lineup"]}, indent=2))
@@ -520,6 +565,15 @@ def build_parser() -> argparse.ArgumentParser:
         child = sub.add_parser(name, help=help_text)
         add_analysis_flags(child)
         child.set_defaults(func=handler)
+
+    lineup_parser = next(
+        a for a in sub.choices.values() if a.prog.endswith(" lineup")
+    )
+    lineup_parser.add_argument(
+        "--season-value",
+        action="store_true",
+        help="rank by season value instead of this week's matchup",
+    )
 
     compare_parser = sub.add_parser(
         "compare", help="side-by-side: role, shot volume, recent games"

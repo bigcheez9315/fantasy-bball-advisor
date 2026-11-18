@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass, field
+from typing import Callable
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -80,8 +81,14 @@ def optimize(
     date: dt.date | None = None,
     schedule: Schedule | None = None,
     include_questionable: bool = True,
+    value: Callable[[Player], float] | None = None,
 ) -> LineupPlan:
-    """Best legal assignment of players to startable slots for one date."""
+    """Best legal assignment of players to startable slots for one date.
+
+    `value` defaults to season-long blended value; pass a matchup-weighted
+    one to set the lineup for the categories still in play this week.
+    """
+    value = value or (lambda p: p.blended_value)
     date = date or dt.date.today()
     schedule = schedule or Schedule(available=False)
     plan = LineupPlan(date=date)
@@ -106,12 +113,12 @@ def optimize(
 
     # Shift values positive so that leaving a slot empty is never "cheaper"
     # than filling it with a below-average player.
-    offset = min((p.blended_value for p in playable), default=0.0)
+    offset = min((value(p) for p in playable), default=0.0)
     cost = np.full((len(playable), len(slots)), INELIGIBLE, dtype=float)
     for i, player in enumerate(playable):
         for j, slot in enumerate(slots):
             if eligible(player, slot):
-                cost[i, j] = -(player.blended_value - offset + 1.0)
+                cost[i, j] = -(value(player) - offset + 1.0)
 
     rows, cols = linear_sum_assignment(cost)
     assigned: set[int] = set()
