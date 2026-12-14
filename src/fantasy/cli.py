@@ -385,6 +385,26 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_whatif(args: argparse.Namespace) -> int:
+    from . import whatif as whatif_mod
+
+    client = _client(args)
+    result = analysis_mod.run(
+        client,
+        date=_parse_date(getattr(args, "date", None)),
+        mode=args.mode,
+        weights=WindowWeights.parse(args.weights),
+        candidate_limit=args.candidates,
+        min_gain=args.min_gain,
+        include_questionable=not args.strict_health,
+        skip_schedule=args.no_schedule,
+    )
+    matchup, opp_proj, outcomes = whatif_mod.run(client, result, args.scenarios, args.week)
+    whatif_mod.print_whatif(matchup, opp_proj, outcomes)
+    report_mod.print_footer(result)
+    return 0
+
+
 def cmd_lineup(args: argparse.Namespace) -> int:
     from . import lineup as lineup_mod
     from . import matchup as matchup_mod
@@ -584,6 +604,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--days", type=int, default=7, help="game log lookback in days (default 7)"
     )
     compare_parser.set_defaults(func=cmd_compare)
+
+    whatif_parser = sub.add_parser(
+        "whatif", help="project a week under roster moves, vs your opponent"
+    )
+    add_analysis_flags(whatif_parser)
+    whatif_parser.add_argument(
+        "scenarios",
+        nargs="*",
+        help='e.g. "drop Alex Sarr, Jeremiah Fears; activate Zach LaVine; add Devin Vassell"',
+    )
+    whatif_parser.add_argument(
+        "--week",
+        default="auto",
+        choices=["auto", "current", "next"],
+        help="which matchup week (auto: this week unless it ends today)",
+    )
+    whatif_parser.set_defaults(func=cmd_whatif)
 
     auth_parser = sub.add_parser("auth", help="run the one-time Yahoo OAuth consent")
     auth_parser.add_argument(

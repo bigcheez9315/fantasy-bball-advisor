@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import math
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -29,6 +30,17 @@ OVERDISPERSION = 1.5
 # Waiver claims in this league clear after `waiver_time` days.
 DEFAULT_WAIVER_DAYS = 2
 EASTERN = dt.timezone(dt.timedelta(hours=-5))  # Yahoo's fantasy day is ET
+IL_SLOTS = {"IL", "IL+"}
+
+
+def parked_on_il(player: Player) -> bool:
+    """Healthy but still sitting in an IL slot: he scores nothing until you
+    activate him (and Yahoo blocks adds/drops until you do)."""
+    return player.selected_position in IL_SLOTS and not player.is_out
+
+
+def active(players: list[Player]) -> list[Player]:
+    return [p for p in players if not parked_on_il(p)]
 
 
 # -- parsing ------------------------------------------------------------------
@@ -196,6 +208,7 @@ class Projection:
     added: dict[str, float]  # remaining-week production only
     starts: int = 0
     daily_bench: dict[dt.date, list[Player]] = field(default_factory=dict)
+    empty: dict[str, int] = field(default_factory=dict)  # slot -> unfilled days
 
 
 def project(
@@ -213,6 +226,7 @@ def project(
     added: dict[str, float] = {}
     starts = 0
     bench: dict[dt.date, list[Player]] = {}
+    empty: Counter[str] = Counter()
     for day in days:
         roster = [
             p
@@ -222,6 +236,7 @@ def project(
         ]
         plan = lineup_mod.optimize(roster, slots, date=day, schedule=schedule)
         bench[day] = plan.bench
+        empty.update(Counter(slots) - Counter(slot for slot, _ in plan.starters))
         for _, player in plan.starters:
             starts += 1
             for stat, value in rates(player).items():
@@ -231,7 +246,9 @@ def project(
     totals = dict(current)
     for stat, value in added.items():
         totals[stat] = totals.get(stat, 0.0) + value
-    return Projection(totals=totals, added=added, starts=starts, daily_bench=bench)
+    return Projection(
+        totals=totals, added=added, starts=starts, daily_bench=bench, empty=dict(empty)
+    )
 
 
 def _pct(totals: dict[str, float], cat: str) -> float:
@@ -541,35 +558,38 @@ class WeekState:
     rows: list[CatOutlook]
 
 
-def week_state(client: Any, analysis: Any, today: dt.date | None = None) -> WeekState:
-    """This week's matchup, both projections and the category outlook."""
+def team_players(client: Any, analysis: Any, team_key: str) -> list[Player]:
+    """Another team's roster, valued on the same pools as everyone else."""
     from .players import WINDOW_ORDER, attach_stats, parse_row
     from .valuation import score_players
 
+    players = [parse_row(r, "opp") for r in client.team_roster(team_key)]
+    by_id = {p.pid: p for p in players}
+    stats = {w: client.stats(by_id.keys(), w) for w in WINDOW_ORDER}
+    attach_stats(by_id, stats, analysis.cats)
+    score_players(players, analysis.pools, analysis.cats, analysis.weights, analysis.cat_weights)
+    return players
+
+
+def week_state(client: Any, analysis: Any, today: dt.date | None = None) -> WeekState:
+    """This week's matchup, both projections and the category outlook."""
     today = today or analysis.date
     matchup = parse_matchup(client.matchup_raw(), client.my_team_key())
     if matchup is None:
         raise SystemExit("No matchup this week (bye or offseason).")
 
-    # Opponent roster, valued on the same pools as everyone else.
-    opp_players = [parse_row(r, "opp") for r in client.team_roster(matchup.opp.team_key)]
-    by_id = {p.pid: p for p in opp_players}
-    stats = {w: client.stats(by_id.keys(), w) for w in WINDOW_ORDER}
-    attach_stats(by_id, stats, analysis.cats)
-    score_players(
-        opp_players, analysis.pools, analysis.cats, analysis.weights, analysis.cat_weights
-    )
+    opp_players = team_players(client, analysis, matchup.opp.team_key)
 
     days = remaining_days(matchup, today)
     schedule = analysis.schedule
     slots = analysis.slots
     returning = returning_players()
-    ret = apply_returns(analysis.my_players, returning, days)
+    ret = apply_returns(active(analysis.my_players), returning, days)
     me_proj = project(
         matchup.me.totals, ret.roster, slots, days, schedule,
         available_from=ret.available_from, unavailable_from=ret.unavailable_from,
     )
-    opp_proj = project(matchup.opp.totals, opp_players, slots, days, schedule)
+    opp_proj = project(matchup.opp.totals, active(opp_players), slots, days, schedule)
     rows = outlook(analysis.cats, matchup.me.totals, matchup.opp.totals, me_proj, opp_proj)
     return WeekState(matchup, days, opp_players, returning, ret, me_proj, opp_proj, rows)
 
@@ -597,7 +617,7 @@ def run(client: Any, analysis: Any, today: dt.date | None = None) -> MatchupRepo
     ]
     streamed = project(
         matchup.opp.totals,
-        opp_players + streamers,
+        active(opp_players) + streamers,
         slots,
         days,
         schedule,
@@ -610,7 +630,7 @@ def run(client: Any, analysis: Any, today: dt.date | None = None) -> MatchupRepo
     best: list[WeekMove] = []
     if max_adds - matchup.me.adds_used > 0:
         best = evaluate_moves(
-            analysis.cats, matchup, analysis.my_players, analysis.available,
+            analysis.cats, matchup, active(analysis.my_players), analysis.available,
             opp_proj, slots, days, schedule, rows, waiver_days=waiver_days,
             returning=returning,
         )
